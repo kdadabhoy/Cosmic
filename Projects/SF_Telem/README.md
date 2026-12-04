@@ -21,7 +21,8 @@ Inspector Top*. Each screen registers its panels into the engine's dock ports.
    (Right / Left / Weapon) and the telemetry drill-down. Records all three ESCs to CSV.
 2. **Drivetrain** — the Shear Force drivetrain calculator (inputs, performance
    curves, results + CSV, what-if explorers, to-scale schematic). Mirrors
-   `SF_DrivetrainCalcsApp`.
+   `SF_DrivetrainCalcsApp`. A slightly **tilted chassis** is a valid result, not
+   only a warning — see [Tilted chassis](#tilted-chassis-drivetrain-screen).
 3. **Weapon** — the weapon data boxes + the predicted spin-up model + weapon
    plots. Drivetrain removed.
 
@@ -34,6 +35,37 @@ Inspector Top*. Each screen registers its panels into the engine's dock ports.
 > **Live stats:** every box's avg/max reset together from *Project Inspector Top →
 > Live Stats* — set an **Avg window (s)** to auto-reset on an interval (0 = keep
 > accumulating until you press **Reset All Stats**); each panel also has its own reset.
+
+## Tilted chassis (Drivetrain screen)
+
+Wheels sized to keep the front and rear surface speeds matched on the **same
+pulleys** have to keep the pulley ratio between their diameters, so a lift grows
+the rear wheel more than the front and the chassis ends up a little nose down.
+The screen quantifies that instead of only flagging it:
+
+- **Drivetrain Inputs → Chassis** takes the **wheelbase** (front axle to rear
+  axle, default 287.5 mm) and two **stations** given as a distance ahead of the
+  front axle (defaults: weapon shaft 38.65 mm, fork tip 250 mm). They are typed in
+  mm or inches and stored in inches like every other input.
+- **Allow a tilted chassis** with a **tilt tolerance** (rear-vs-front ride-height
+  mismatch, default 1 mm). Off: a mismatch past 0.02 in reads `NOT LEVEL`, as
+  before. On: a mismatch inside the tolerance reads `TILT OK` and states the tilt.
+- **Drivetrain Results** shows the verdict with the tilt angle
+  (`atan(mismatch / wheelbase)`, + = nose down), the per-axle clearance gain
+  against the baseline, and the height change at each station:
+  `front rise - (rear rise - front rise) x distance ahead / wheelbase`.
+- **Drivetrain Explorers → Lift planner** gains a second mode, **Keep pulleys
+  (report the tilt)**, unlocked by the toggle. It changes no pulley and holds the
+  exact speed sync, and lists the tilt and station heights each front lift gives,
+  plus the front-lift band that stays inside the tolerance.
+- The viewport schematic draws the axles the real wheelbase apart, so the chassis
+  bar sits at the real tilt, with a marker at each station.
+
+Check case (the 2026 wheel change, baseline 2.5 / 3.5 in): front 2.6575 in, rear
+3.7205 in, 20 / 28 tooth wheel pulleys, 30 tooth motor pulleys, mount offset
+0.5 in → rear rides 0.80 mm high, 0.16° nose down, weapon shaft +1.89 mm, fork
+tip +1.30 mm. `tests/test_sftelem_drivetrain.cpp` holds these with their hand
+calculations.
 
 ## Robustness (1, 2 or 3 ESCs)
 

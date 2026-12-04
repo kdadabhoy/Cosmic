@@ -17,8 +17,13 @@
 //     launch behaviour) and a front/rear velocity-sync check.
 //   * Export the full time series to a CSV (same config-header format as the
 //     original tool).
-//   * A to-scale side schematic of the two wheels + pulleys is drawn in the
-//     viewport so geometry changes are visible at a glance.
+//   * A to-scale side schematic of the two wheels + chassis is drawn in the
+//     viewport (real wheelbase, real tilt) so geometry changes are visible at
+//     a glance.
+//   * A tilted chassis can be allowed: the level check then reads OK inside a
+//     tolerance, states the tilt angle and the height change at two stations
+//     ahead of the front axle, and the lift planner can keep the pulleys and
+//     report the tilt each lift costs instead of requiring level.
 //
 // All physics lives in DrivetrainModel.h; this file is purely the front-end.
 // ============================================================================
@@ -54,6 +59,8 @@ namespace Workspace
         void DrawWheelSweepTab();   // metrics vs wheel diameter
         void DrawPulleyRatioTab();  // metrics vs pulley teeth (+/-5 around current)
         void DrawLiftPlannerTab();      // target a clearance gain; list whole-tooth re-sync options
+        void DrawLiftTiltTable();       // lift planner, keep-pulleys mode: the tilt each lift gives
+        void DrawChassisAttitude();     // Results block: level / tilt status + station height changes
         void DrawSamePulleyRangeTab();  // clearance range achievable with pulleys untouched
 
         // --- Helpers ---
@@ -102,6 +109,10 @@ namespace Workspace
         double m_LiftTarget       = 0.5;   // target ground-clearance increase (always stored in inches)
         bool   m_LiftIncludeMotor = true;  // also offer motor-pulley swaps (changes speed more)
         bool   m_LiftUnitMM       = false; // input/display the lift target in mm instead of inches
+        int    m_LiftMode         = 0;     // 0 = stay level (swap a pulley), 1 = keep pulleys (tilt allowed)
+
+        // --- Tilt geometry inputs (wheelbase, stations, tolerance) ---
+        bool   m_TiltUnitMM       = true;  // type them in mm (CAD units) instead of inches; stored in inches
 
         // CSV export
         char        m_ExportName[96] = "drivetrain_run";
@@ -115,6 +126,8 @@ namespace Workspace
         glm::vec2 m_RearWheelWorld  = { 0.0f, 0.0f };
         float     m_FrontWheelDia   = 0.0f;
         float     m_RearWheelDia    = 0.0f;
+        glm::vec2 m_StationWorld[k_ChassisStationCount] = {};   // station markers on the chassis line
+        glm::vec2 m_VerdictWorld    = { 0.0f, 0.0f };           // where the level / tilt verdict text goes
         bool      m_SchematicValid  = false;
     };
 

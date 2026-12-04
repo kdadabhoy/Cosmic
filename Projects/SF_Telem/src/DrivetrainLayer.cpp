@@ -38,6 +38,45 @@ namespace Workspace
             for (double x : v) { lo = std::min(lo, x); hi = std::max(hi, x); }
             return true;
         }
+
+        // Level / tilt verdict colours: green = level, yellow-green = tilted but
+        // allowed, orange = not level. Shared by Results, the lift planner and
+        // the schematic so the three always agree.
+        ImVec4 ChassisStatusColor(int status)
+        {
+            switch (status)
+            {
+                case CHASSIS_LEVEL:   return { 0.35f, 0.94f, 0.45f, 1.0f };
+                case CHASSIS_TILT_OK: return { 0.75f, 0.92f, 0.30f, 1.0f };
+            }
+            return { 1.00f, 0.59f, 0.24f, 1.0f };
+        }
+
+        // One-line level / tilt verdict for a config, e.g.
+        //   TILT OK: rear end rides 0.031" (0.80 mm) high, 0.16 deg nose down  (inside the 1.00 mm tolerance)
+        void FormatChassisVerdict(const DrivetrainConfig& cfg, char* buf, size_t bufSize)
+        {
+            const ChassisAttitude att = ComputeChassisAttitude(cfg);
+            if (att.status == CHASSIS_LEVEL)
+            {
+                snprintf(buf, bufSize, "CHASSIS LEVEL  (mount offset %.3f\" = rear-front radius)",
+                         cfg.mountOffsetIn);
+                return;
+            }
+
+            const bool   rearHigh = att.rearHighIn > 0.0;
+            const double highIn   = std::abs(att.rearHighIn);
+            char tail[72];
+            if (att.status == CHASSIS_TILT_OK)
+                snprintf(tail, sizeof(tail), "inside the %.2f mm tolerance", cfg.tiltTolIn * DT::IN_TO_MM);
+            else
+                snprintf(tail, sizeof(tail), "need mount offset %.3f\"", att.levelOffsetIn);
+
+            snprintf(buf, bufSize, "%s: %s end rides %.3f\" (%.2f mm) high, %.2f deg nose %s  (%s)",
+                     att.status == CHASSIS_TILT_OK ? "TILT OK" : "NOT LEVEL",
+                     rearHigh ? "rear" : "front", highIn, highIn * DT::IN_TO_MM,
+                     std::abs(att.tiltDeg), rearHigh ? "down" : "up", tail);
+        }
     }
 
     // =========================================================================
@@ -53,7 +92,7 @@ namespace Workspace
 
         // The viewport is a small fixed schematic stage — no manual panning.
         m_Camera.SetManualMovementEnabled(false);
-        m_Camera.SetZoomLimits(0.05f, 5.0f);
+        m_Camera.SetZoomLimits(0.05f, 50.0f);   // the to-scale frame (wheelbase + stations) needs more than the old 5
         m_Camera.SetZoomLevel(0.22f);
 
         Recompute();
@@ -247,6 +286,60 @@ namespace Workspace
             ImGui::SetTooltip("How much higher the rear axle mounts than the front on the chassis.\n"
                               "Level when this equals (rear radius - front radius) = (rearDia - frontDia)/2.");
 
+        // --- Tilt geometry. Stored in inches like everything else; typed in mm
+        // by default because these numbers come straight off the CAD.
+        ImGui::Spacing();
+        ImGui::TextDisabled("Tilt, in:"); ImGui::SameLine();
+        if (ImGui::RadioButton("mm##tiltunit", m_TiltUnitMM))      m_TiltUnitMM = true;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("inches##tiltunit", !m_TiltUnitMM)) m_TiltUnitMM = false;
+
+        // One length field shown in the picked unit. `id` keeps the widget the
+        // same when the unit (and so the visible label) changes.
+        auto Len = [&](const char* name, const char* id, double* valueIn, double stepMm)
+        {
+            const double scale = m_TiltUnitMM ? DT::IN_TO_MM : 1.0;
+            double shown = *valueIn * scale;
+            char label[96];
+            snprintf(label, sizeof(label), "%s (%s)###%s", name, m_TiltUnitMM ? "mm" : "in", id);
+            const double step = m_TiltUnitMM ? stepMm : stepMm / DT::IN_TO_MM;
+            ImGui::SetNextItemWidth(w);
+            if (ImGui::InputDouble(label, &shown, step, step * 10.0, m_TiltUnitMM ? "%.2f" : "%.4f"))
+            {
+                *valueIn = shown / scale;
+                changed = true;
+            }
+        };
+
+        Len("Wheelbase", "wheelbase", &m_Cfg.wheelbaseIn, 0.5);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Front axle to rear axle. Turns the ride-height mismatch into a tilt angle.");
+        if (m_Cfg.wheelbaseIn < 0.1) m_Cfg.wheelbaseIn = 0.1;
+
+        for (int i = 0; i < k_ChassisStationCount; ++i)
+        {
+            char name[64], id[16];
+            snprintf(name, sizeof(name), "%s ahead", m_Cfg.stations[i].name);   // short: the docked panel is narrow
+            snprintf(id, sizeof(id), "station%d", i);
+            Len(name, id, &m_Cfg.stations[i].aheadIn, 0.5);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Distance along the chassis from the front axle (negative = behind it).\n"
+                                  "Results reports how much this point rises or drops.");
+        }
+
+        changed |= ImGui::Checkbox("Allow a tilted chassis", &m_Cfg.allowTilt);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Wheels sized to keep the surface speeds matched on the same pulleys tilt the\n"
+                              "chassis a little. With this on, a tilt inside the tolerance reads as OK.");
+        ImGui::BeginDisabled(!m_Cfg.allowTilt);
+        Len("Tilt tolerance", "tilttol", &m_Cfg.tiltTolIn, 0.1);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Largest rear-vs-front ride-height mismatch still accepted.");
+        ImGui::EndDisabled();
+        if (m_Cfg.tiltTolIn < 0.0) m_Cfg.tiltTolIn = 0.0;
+        ImGui::TextDisabled("  = %.2f deg over the wheelbase",
+                            std::atan(m_Cfg.tiltTolIn / m_Cfg.wheelbaseIn) * DT::RAD_TO_DEG);
+
         ImGui::SeparatorText("Efficiency");
         Dbl("Speed factor",          &m_Cfg.speedFactor,          0.01, "%.3f");
         Dbl("Drivetrain efficiency", &m_Cfg.drivetrainEfficiency, 0.01, "%.3f");
@@ -372,6 +465,43 @@ namespace Workspace
     }
 
     // -------------------------------------------------------------------------
+    // Chassis attitude (part of Results) — the level / tilt verdict with the
+    // tilt angle, then how far each station ahead of the front axle rose or
+    // dropped against the baseline. A nose-down tilt gives back some of the
+    // front axle's clearance gain the further forward you look.
+    // -------------------------------------------------------------------------
+    void DrivetrainLayer::DrawChassisAttitude()
+    {
+        const ChassisAttitude att = ComputeChassisAttitude(m_Cfg);
+
+        char verdict[200];
+        FormatChassisVerdict(m_Cfg, verdict, sizeof(verdict));
+        ImGui::Spacing();
+        ImGui::TextColored(ChassisStatusColor(att.status), "%s", verdict);
+        ImGui::TextDisabled("  tilt %+.3f deg (+ = nose down) over the %.1f mm (%.3f in) wheelbase",
+                            att.tiltDeg, m_Cfg.wheelbaseIn * DT::IN_TO_MM, m_Cfg.wheelbaseIn);
+
+        if (!m_HasBaseline)
+        {
+            ImGui::TextDisabled("  Set a baseline to see the height change at each station.");
+            return;
+        }
+
+        ImGui::TextUnformatted("Height change vs baseline at:");
+        for (int i = 0; i < k_ChassisStationCount; ++i)
+        {
+            const ChassisStation& st = m_Cfg.stations[i];
+            const double dh = StationHeightChangeIn(m_Cfg, m_Baseline, st.aheadIn);
+            const bool moved = std::abs(dh) > 1e-6;
+            const ImVec4 col = !moved    ? ImVec4(0.6f, 0.6f, 0.6f, 1.0f)
+                             : dh > 0.0  ? ImVec4(0.45f, 1.0f, 0.55f, 1.0f)
+                                         : ImVec4(1.0f, 0.6f, 0.35f, 1.0f);
+            ImGui::TextColored(col, "  %s: %+.2f mm (%+.3f in), %.2f mm ahead of the front axle",
+                               st.name, dh * DT::IN_TO_MM, dh, st.aheadIn * DT::IN_TO_MM);
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Results & export — detailed metric table + CSV writer.
     // -------------------------------------------------------------------------
     void DrivetrainLayer::DrawResultsWindow()
@@ -416,6 +546,7 @@ namespace Workspace
         const double clrF = m_Cfg.frontWheelInches * 0.5;
         const double clrR = m_Cfg.rearWheelInches  * 0.5;
         ImGui::Spacing();
+        ImGui::PushTextWrapPos(0.0f);   // these lines are long; wrap them in the narrow docked panel
         ImGui::Text("Ground clearance (wheel radius): front %.3f in (%.1f mm), rear %.3f in (%.1f mm)",
                     clrF, clrF * 25.4, clrR, clrR * 25.4);
         if (m_HasBaseline)
@@ -427,6 +558,9 @@ namespace Workspace
             ImGui::TextColored(gc, "  gained vs baseline: front %+.3f in (%+.1f mm), rear %+.3f in (%+.1f mm)",
                                gF, gF * 25.4, gR, gR * 25.4);
         }
+
+        DrawChassisAttitude();
+        ImGui::PopTextWrapPos();
 
         // Colour a numeric cell when it differs from the baseline, and show the
         // baseline value inline. No-op styling when there is no baseline.
@@ -521,6 +655,15 @@ namespace Workspace
             CRow("Rear wheel pulley",     "%.0f", m_Cfg.rearPulleyTeeth,      m_Baseline.rearPulleyTeeth);
             CRow("Rear motor pulley",     "%.0f", m_Cfg.motorPulleyRear,      m_Baseline.motorPulleyRear);
             CRow("Axle mount offset (in)","%.4f", m_Cfg.mountOffsetIn,        m_Baseline.mountOffsetIn);
+            CRow("Wheelbase (in)",        "%.4f", m_Cfg.wheelbaseIn,          m_Baseline.wheelbaseIn);
+            for (int i = 0; i < k_ChassisStationCount; ++i)
+            {
+                char name[64];
+                snprintf(name, sizeof(name), "%s ahead (in)", m_Cfg.stations[i].name);
+                CRow(name,                "%.4f", m_Cfg.stations[i].aheadIn,  m_Baseline.stations[i].aheadIn);
+            }
+            CRow("Tilt allowed (1 = yes)","%.0f", m_Cfg.allowTilt ? 1.0 : 0.0, m_Baseline.allowTilt ? 1.0 : 0.0);
+            CRow("Tilt tolerance (in)",   "%.4f", m_Cfg.tiltTolIn,            m_Baseline.tiltTolIn);
             CRow("Speed factor",          "%.3f", m_Cfg.speedFactor,          m_Baseline.speedFactor);
             CRow("Drivetrain efficiency", "%.3f", m_Cfg.drivetrainEfficiency, m_Baseline.drivetrainEfficiency);
             CRow("Motor Kv (rpm/V)",      "%.1f", m_Cfg.kv,                   m_Baseline.kv);
@@ -875,11 +1018,31 @@ namespace Workspace
 
     void DrivetrainLayer::DrawLiftPlannerTab()
     {
-        ImGui::TextWrapped(
-            "Enter a target ground-clearance gain. Both wheels grow by 2x that "
-            "(clearance = wheel radius), so the chassis stays level. The tool then "
-            "lists whole-tooth pulley changes whose EXACT clearance (0 sync error) "
-            "lands nearest your target.");
+        // Two ways to lift: stay level and swap a pulley, or keep the pulleys and
+        // let the chassis tilt. The second only makes sense once a tilted chassis
+        // is allowed, so it is locked until that is ticked.
+        if (ImGui::Checkbox("Allow a tilted chassis##lift", &m_Cfg.allowTilt)) m_Dirty = true;
+        if (!m_Cfg.allowTilt) m_LiftMode = 0;
+        ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+        ImGui::RadioButton("Stay level (swap a pulley)", &m_LiftMode, 0);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!m_Cfg.allowTilt);
+        ImGui::RadioButton("Keep pulleys (report the tilt)", &m_LiftMode, 1);
+        ImGui::EndDisabled();
+        const bool keepPulleys = (m_LiftMode == 1);
+
+        if (keepPulleys)
+            ImGui::TextWrapped(
+                "Enter a target ground-clearance gain at the FRONT axle. No pulley "
+                "changes: the rear wheel is re-sized to hold the exact speed sync the "
+                "current pulleys need, so it grows by a different amount and the chassis "
+                "tilts. The table reports the tilt each lift gives.");
+        else
+            ImGui::TextWrapped(
+                "Enter a target ground-clearance gain. Both wheels grow by 2x that "
+                "(clearance = wheel radius), so the chassis stays level. The tool then "
+                "lists whole-tooth pulley changes whose EXACT clearance (0 sync error) "
+                "lands nearest your target.");
 
         // Target is always stored in inches; the box just lets you type mm.
         const double IN_TO_MM = 25.4;
@@ -902,6 +1065,12 @@ namespace Workspace
             ImGui::InputDouble("Target clearance (in)", &m_LiftTarget, 0.05, 0.25, "%.4f");
             if (m_LiftTarget < 0.0) m_LiftTarget = 0.0;
             ImGui::SameLine(); ImGui::TextDisabled("= %.2f mm", m_LiftTarget * IN_TO_MM);
+        }
+
+        if (keepPulleys)
+        {
+            DrawLiftTiltTable();
+            return;
         }
 
         ImGui::Checkbox("Include motor-pulley swaps", &m_LiftIncludeMotor);
@@ -1017,6 +1186,125 @@ namespace Workspace
             ImGui::EndTable();
         }
         ImGui::TextDisabled("Wheel diameters come out exact (custom) so the teeth stay whole and sync is perfect.");
+    }
+
+    // -------------------------------------------------------------------------
+    // Lift planner, keep-pulleys mode — no pulley changes and exact speed sync,
+    // so the rear wheel is always frontDia x (rear ratio / front ratio). Lifting
+    // the front axle by h lifts the rear by a different amount, and the gap is
+    // the tilt. Rows walk from a quarter of the target up to twice the target;
+    // each one states its tilt, whether that is inside the tolerance, and what
+    // it does to the height at the stations. All gains are against the CURRENT
+    // wheels (the same reference the stay-level table uses).
+    // -------------------------------------------------------------------------
+    void DrivetrainLayer::DrawLiftTiltTable()
+    {
+        const double unit    = m_LiftUnitMM ? DT::IN_TO_MM : 1.0;   // inches -> shown unit
+        const char*  unitStr = m_LiftUnitMM ? "mm" : "in";
+        const char*  lenFmt  = m_LiftUnitMM ? "%+.2f" : "%+.4f";
+
+        // Front-lift band that stays inside the tilt tolerance.
+        double bandLo = 0.0, bandHi = 0.0;
+        if (TiltLiftBandIn(m_Cfg, m_Cfg.tiltTolIn, bandLo, bandHi))
+        {
+            char lo[24], hi[24];
+            snprintf(lo, sizeof(lo), lenFmt, bandLo * unit);
+            snprintf(hi, sizeof(hi), lenFmt, bandHi * unit);
+            ImGui::Text("Tilt stays inside the %.2f mm tolerance for a front lift of", m_Cfg.tiltTolIn * DT::IN_TO_MM);
+            ImGui::SameLine();
+            ImGui::TextColored(ChassisStatusColor(CHASSIS_TILT_OK), "%s to %s %s", lo, hi, unitStr);
+        }
+        else
+        {
+            ImGui::TextDisabled("Front and rear pulley ratios are equal, so a lift never changes the tilt.");
+        }
+
+        // Gather the rows: the target itself plus steps either side of it.
+        struct TiltRow { double frontLiftIn; DrivetrainConfig cfg; ChassisAttitude att; bool isTarget; };
+        std::vector<TiltRow> rows;
+        const int k_StepsPerTarget = 4;
+        for (int k = 1; k <= 2 * k_StepsPerTarget; ++k)
+        {
+            TiltRow row;
+            row.frontLiftIn = m_LiftTarget * (double)k / (double)k_StepsPerTarget;
+            row.cfg         = LiftKeepingPulleys(m_Cfg, row.frontLiftIn);
+            row.att         = ComputeChassisAttitude(row.cfg);
+            row.isTarget    = (k == k_StepsPerTarget);
+            rows.push_back(row);
+            if (m_LiftTarget <= 0.0) break;   // a zero target is one row: the current wheels re-synced
+        }
+
+        ImGui::Spacing();
+        ImGui::SeparatorText("Lifts on the current pulleys (0 sync error), gains vs the current wheels");
+        if (ImGui::BeginTable("lifttilt", 9,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp, ImVec2(0, 280)))
+        {
+            char head[k_ChassisStationCount][64];
+            for (int s = 0; s < k_ChassisStationCount; ++s)
+                snprintf(head[s], sizeof(head[s]), "%s (%s)", m_Cfg.stations[s].name, unitStr);
+
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn(m_LiftUnitMM ? "Front lift (mm)" : "Front lift (in)");
+            ImGui::TableSetupColumn(m_LiftUnitMM ? "Rear lift (mm)"  : "Rear lift (in)");
+            ImGui::TableSetupColumn("Front dia");
+            ImGui::TableSetupColumn("Rear dia");
+            ImGui::TableSetupColumn("Tilt");
+            for (int s = 0; s < k_ChassisStationCount; ++s)
+                ImGui::TableSetupColumn(head[s]);
+            ImGui::TableSetupColumn("Top mph");
+            ImGui::TableSetupColumn("");
+            ImGui::TableHeadersRow();
+
+            int applyRow = -1;   // applied after the loop so every row is drawn from the same config
+            for (int i = 0; i < (int)rows.size(); ++i)
+            {
+                const TiltRow& r = rows[i];
+                const double rearLiftIn = (r.cfg.rearWheelInches - m_Cfg.rearWheelInches) * 0.5;
+                const ImVec4 statusCol  = ChassisStatusColor(r.att.status);
+
+                ImGui::TableNextRow();
+                if (r.isTarget) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, IM_COL32(40, 110, 55, 90));
+
+                ImGui::TableNextColumn(); ImGui::Text(lenFmt, r.frontLiftIn * unit);
+                if (r.isTarget) { ImGui::SameLine(); ImGui::TextDisabled("(target)"); }
+                ImGui::TableNextColumn(); ImGui::Text(lenFmt, rearLiftIn * unit);
+                ImGui::TableNextColumn(); ImGui::Text("%.4f", r.cfg.frontWheelInches);
+                ImGui::TableNextColumn(); ImGui::Text("%.4f", r.cfg.rearWheelInches);
+
+                // Tilt: how high the rear rides, the angle, and the verdict.
+                ImGui::TableNextColumn();
+                const char* word = (r.att.status == CHASSIS_LEVEL)   ? "level"
+                                 : (r.att.status == CHASSIS_TILT_OK) ? "OK" : "over";
+                ImGui::TextColored(statusCol, "%+.2f mm, %+.2f deg  %s",
+                                   r.att.rearHighIn * DT::IN_TO_MM, r.att.tiltDeg, word);
+
+                for (int s = 0; s < k_ChassisStationCount; ++s)
+                {
+                    const double dh = StationHeightChangeIn(r.cfg, m_Cfg, m_Cfg.stations[s].aheadIn);
+                    ImGui::TableNextColumn(); ImGui::Text(lenFmt, dh * unit);
+                }
+
+                ImGui::TableNextColumn();
+                ImGui::Text("%.2f", SimulateAxleMetrics(m_Cfg, r.cfg.frontWheelInches,
+                                                        m_Cfg.frontPulleyTeeth, m_Cfg.motorPulleyFront).topSpeedMph);
+
+                ImGui::TableNextColumn();
+                ImGui::PushID(i);
+                if (ImGui::SmallButton("Apply")) applyRow = i;
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+
+            if (applyRow >= 0)
+            {
+                m_Cfg.frontWheelInches = rows[applyRow].cfg.frontWheelInches;
+                m_Cfg.rearWheelInches  = rows[applyRow].cfg.rearWheelInches;
+                m_Dirty = true;
+            }
+        }
+        ImGui::TextDisabled("Tilt is the rear ride height above level (+ = rear high, nose down). "
+                            "Station columns are the height change at that point.");
     }
 
     // -------------------------------------------------------------------------
@@ -1169,13 +1457,23 @@ namespace Workspace
         csv << "Front Ground Clearance (in)," << (c.frontWheelInches * 0.5) << "\n";
         csv << "Rear Ground Clearance (in),"  << (c.rearWheelInches  * 0.5) << "\n";
         csv << "Axle Mount Offset (in),"      << c.mountOffsetIn << "\n";
-        csv << "Chassis Level,"               << ((std::abs((c.rearWheelInches - c.frontWheelInches) * 0.5 - c.mountOffsetIn) < 0.02) ? "LEVEL" : "TILTED") << "\n";
+        const ChassisAttitude att = ComputeChassisAttitude(c);
+        csv << "Chassis Level,"               << (att.status == CHASSIS_LEVEL   ? "LEVEL"
+                                                : att.status == CHASSIS_TILT_OK ? "TILT OK" : "TILTED") << "\n";
+        csv << "Wheelbase (in),"              << c.wheelbaseIn << "\n";
+        csv << "Rear Ride Height Above Level (in)," << att.rearHighIn << "\n";
+        csv << "Chassis Tilt (deg nose down),"      << att.tiltDeg    << "\n";
+        csv << "Tilt Allowed,"                << (c.allowTilt ? "YES" : "NO") << "\n";
+        csv << "Tilt Tolerance (in),"         << c.tiltTolIn << "\n";
         if (m_HasBaseline)
         {
             csv << "Baseline Front Wheel Dia (in)," << m_Baseline.frontWheelInches << "\n";
             csv << "Baseline Rear Wheel Dia (in),"  << m_Baseline.rearWheelInches  << "\n";
             csv << "Clearance Gain Front (in),"     << ((c.frontWheelInches - m_Baseline.frontWheelInches) * 0.5) << "\n";
             csv << "Clearance Gain Rear (in),"      << ((c.rearWheelInches  - m_Baseline.rearWheelInches)  * 0.5) << "\n";
+            for (int i = 0; i < k_ChassisStationCount; ++i)
+                csv << "Height Change at " << c.stations[i].name << " " << c.stations[i].aheadIn
+                    << " in ahead of front axle (in)," << StationHeightChangeIn(c, m_Baseline, c.stations[i].aheadIn) << "\n";
         }
         csv << "\n";
 
@@ -1219,12 +1517,14 @@ namespace Workspace
     }
 
     // =========================================================================
-    // Viewport schematic — a side view of the robot. The two wheel MOUNTS (axles)
-    // are pinned at the same fixed height (a level chassis); each wheel grows
-    // around its mount, so changing a diameter moves the ground contact and the
-    // ride height. The faded ring is the saved baseline, the bold ring is the
-    // current wheel. The line joining the two ground contacts tilts when the
-    // wheels differ, i.e. when the chassis would NOT sit level.
+    // Viewport schematic — a to-scale side view of the robot. Both wheels sit on
+    // flat ground the real wheelbase apart; each axle rides one wheel radius up,
+    // so changing a diameter moves the ride height. The faded ring is the saved
+    // baseline, the bold ring is the current wheel. The chassis bar joins the two
+    // axle mounts, so it is drawn at the REAL tilt (mismatch over wheelbase): a
+    // fraction of a degree looks like a fraction of a degree. The thin line
+    // carries the chassis on to the stations ahead of the front axle, each with
+    // a marker dot, so the nose-down drop at the weapon end can be seen and read.
     // =========================================================================
     void DrivetrainLayer::RenderSchematic()
     {
@@ -1240,8 +1540,10 @@ namespace Workspace
         const float rMax   = std::max({ rNewF, rNewR, rBaseF, rBaseR, 0.5f });
         const float mountOffset = (float)m_Cfg.mountOffsetIn; // rear mount above front
 
-        const float halfSep = rMax + 0.8f;
-        const float xF = halfSep, xR = -halfSep;
+        // Axles sit the real wheelbase apart (front on the right), so the slope
+        // of the bar between the two mounts is the real chassis tilt.
+        const float wheelbase = std::max((float)m_Cfg.wheelbaseIn, 0.1f);
+        const float xF = wheelbase * 0.5f, xR = -wheelbase * 0.5f;
 
         // Chassis attach points: the rear mount sits `mountOffset` higher on the
         // chassis, which cancels the wheel-radius difference. The bar is level
@@ -1249,20 +1551,39 @@ namespace Workspace
         const float base = 0.35f;                      // attach a touch above each axle
         const float topF = rNewF + base;
         const float topR = rNewR + base - mountOffset;
-        const float mismatch = (rNewR - rNewF) - mountOffset; // 0 => level
+        const float mismatch = (rNewR - rNewF) - mountOffset; // 0 => level, + => rear high (nose down)
+
+        // Height of the chassis line at any x: through both attach points, so it
+        // drops ahead of the front axle when the nose is down.
+        auto chassisY = [&](float x) { return topF - mismatch * (x - xF) / wheelbase; };
 
         m_FrontWheelWorld = { xF, rNewF };
         m_RearWheelWorld  = { xR, rNewR };
         m_FrontWheelDia   = (float)m_Cfg.frontWheelInches;
         m_RearWheelDia    = (float)m_Cfg.rearWheelInches;
 
-        // Frame the full wheels + chassis (extra headroom for the verdict label).
-        const float yTop = std::max({ 2.0f * rMax, topF, topR }) + 0.8f;
-        const float yBot = -0.4f;
-        const float xMin = xR - rMax - 0.5f, xMax = xF + rMax + 0.5f;
+        // Station markers ride on the chassis line. The line is carried out to
+        // the furthest station either way.
+        float xLineMin = xR, xLineMax = xF;
+        for (int i = 0; i < k_ChassisStationCount; ++i)
+        {
+            const float xS = xF + (float)m_Cfg.stations[i].aheadIn;
+            m_StationWorld[i] = { xS, chassisY(xS) };
+            xLineMin = std::min(xLineMin, xS);
+            xLineMax = std::max(xLineMax, xS);
+        }
+
+        // Frame the full wheels + chassis + stations (extra headroom for the
+        // verdict label).
+        const float yTop = std::max({ 2.0f * rMax, topF, topR, chassisY(xLineMin), chassisY(xLineMax) }) + 0.8f;
+        const float yBot = std::min({ 0.0f, chassisY(xLineMin), chassisY(xLineMax) }) - 1.2f;   // room for the wheel labels under the ground
+        const float xMin = std::min(xR - rMax, xLineMin) - 0.5f;
+        const float xMax = std::max(xF + rMax, xLineMax) + 0.5f;
+        const float cx = (xMin + xMax) * 0.5f;
         const float cy = (yTop + yBot) * 0.5f;
         const float halfH = (yTop - yBot) * 0.5f;
         const float halfW = (xMax - xMin) * 0.5f;
+        m_VerdictWorld = { cx, 2.0f * rMax + 0.35f };
 
         const glm::vec2 vp = Cosmic::Application::Get().GetViewportSize();
         const float aspect = (vp.y > 0.0f) ? vp.x / vp.y : (16.0f / 9.0f);
@@ -1270,7 +1591,7 @@ namespace Workspace
         // Match the camera aspect to the ACTUAL viewport each frame, otherwise
         // circles render as ellipses (resize events carry the whole window size).
         if (vp.y > 0.0f) m_Camera.OnResize(vp.x, vp.y);
-        m_Camera.SetPosition({ 0.0f, cy, 0.0f });
+        m_Camera.SetPosition({ cx, cy, 0.0f });
         m_Camera.SetZoomLevel(std::max(zoom, 0.5f));
 
         Cosmic::Renderer2D::BeginScene(m_Camera.GetCamera());
@@ -1283,10 +1604,11 @@ namespace Workspace
                                      { 0.50f, 0.53f, 0.60f, 1.0f });
 
         // --- Chassis: a bar between the two mount attach points (tilts with the
-        // mismatch). Green when level, orange when not. Drawn behind the wheels.
-        const bool  level = std::abs(mismatch) < 0.02f;
-        const glm::vec4 ccol = level ? glm::vec4(0.30f, 0.85f, 0.40f, 1.0f)
-                                     : glm::vec4(1.0f, 0.60f, 0.25f, 1.0f);
+        // mismatch). Green when level, yellow-green when tilted but allowed,
+        // orange when not level. Drawn behind the wheels.
+        const int   status = ComputeChassisAttitude(m_Cfg).status;
+        const bool  level  = (status == CHASSIS_LEVEL);
+        const glm::vec4 ccol = ToVec4(ChassisStatusColor(status));
         {
             const glm::vec2 a = { xR, topR }, b = { xF, topF };
             const glm::vec2 mid = (a + b) * 0.5f;
@@ -1297,8 +1619,16 @@ namespace Workspace
                                                 { ccol.r, ccol.g, ccol.b, 0.85f });
             // Faded horizontal reference so any tilt is obvious.
             if (!level)
-                Cosmic::Renderer2D::DrawLine({ xR, topF, -0.02f }, { xF, topF, -0.02f },
+                Cosmic::Renderer2D::DrawLine({ xLineMin, topF, -0.02f }, { xLineMax, topF, -0.02f },
                                              { 0.7f, 0.7f, 0.72f, 0.35f });
+
+            // The chassis line carried on to the stations, with a dot at each.
+            Cosmic::Renderer2D::DrawLine({ xLineMin, chassisY(xLineMin), -0.025f },
+                                         { xLineMax, chassisY(xLineMax), -0.025f },
+                                         { ccol.r, ccol.g, ccol.b, 0.85f });
+            for (int i = 0; i < k_ChassisStationCount; ++i)
+                Cosmic::Renderer2D::DrawCircle({ m_StationWorld[i].x, m_StationWorld[i].y, 0.02f }, { 0.20f, 0.20f },
+                                               { ccol.r, ccol.g, ccol.b, 1.0f }, 1.0f, 0.01f);
         }
         // Mount struts (axle -> chassis attach point).
         Cosmic::Renderer2D::DrawLine({ xF, rNewF, -0.02f }, { xF, topF, -0.02f }, { 0.55f, 0.58f, 0.66f, 1.0f });
@@ -1361,52 +1691,60 @@ namespace Workspace
         };
 
         ImDrawList* dl = ImGui::GetForegroundDrawList();
-        char buf[80];
+        char buf[200];
         ImVec2 p;
 
-        if (worldToScreen(m_FrontWheelWorld, p))
+        // Text anchored on a screen x (align 0 = starts there, 0.5 = centred on
+        // it), nudged back inside the viewport if it would run off either side.
+        auto anchoredText = [&](float x, float align, float y, ImU32 col, const char* text)
         {
-            snprintf(buf, sizeof(buf), "Front  %.3f\"", m_FrontWheelDia);
-            dl->AddText(ImVec2(p.x + 8.0f, p.y - 16.0f), IM_COL32(255, 158, 51, 255), buf);
+            const float w  = ImGui::CalcTextSize(text).x;
+            const float lo = vpPos.x + 4.0f;
+            const float hi = std::max(lo, vpPos.x + vpSize.x - w - 4.0f);
+            dl->AddText(ImVec2(std::clamp(x - w * align, lo, hi), y), col, text);
+        };
+
+        // Wheel labels sit under the ground line, centred on each wheel, so they
+        // stay clear of the wheel and the chassis however small the wheel draws.
+        auto wheelLabel = [&](const glm::vec2& axleWorld, const char* name, float dia, double baseDia,
+                              ImU32 col, ImU32 baseCol)
+        {
+            if (!worldToScreen({ axleWorld.x, 0.0f }, p)) return;
+            snprintf(buf, sizeof(buf), "%s  %.3f\"", name, dia);
+            anchoredText(p.x, 0.5f, p.y + 8.0f, col, buf);
             if (m_HasBaseline)
             {
-                snprintf(buf, sizeof(buf), "base %.3f\"", m_Baseline.frontWheelInches);
-                dl->AddText(ImVec2(p.x + 8.0f, p.y + 2.0f), IM_COL32(255, 158, 51, 140), buf);
+                snprintf(buf, sizeof(buf), "base %.3f\"", baseDia);
+                anchoredText(p.x, 0.5f, p.y + 26.0f, baseCol, buf);
             }
-        }
-        if (worldToScreen(m_RearWheelWorld, p))
+        };
+        wheelLabel(m_FrontWheelWorld, "Front", m_FrontWheelDia, m_Baseline.frontWheelInches,
+                   IM_COL32(255, 158, 51, 255), IM_COL32(255, 158, 51, 140));
+        wheelLabel(m_RearWheelWorld,  "Rear",  m_RearWheelDia,  m_Baseline.rearWheelInches,
+                   IM_COL32(77, 204, 217, 255), IM_COL32(77, 204, 217, 140));
+
+        // Station markers: the name, plus the height change against the baseline
+        // when there is one.
+        const ImU32 statusCol = ImGui::GetColorU32(ChassisStatusColor(ComputeChassisAttitude(m_Cfg).status));
+        for (int i = 0; i < k_ChassisStationCount; ++i)
         {
-            snprintf(buf, sizeof(buf), "Rear  %.3f\"", m_RearWheelDia);
-            dl->AddText(ImVec2(p.x - 96.0f, p.y - 16.0f), IM_COL32(77, 204, 217, 255), buf);
+            if (!worldToScreen(m_StationWorld[i], p)) continue;
+            const ChassisStation& st = m_Cfg.stations[i];
             if (m_HasBaseline)
-            {
-                snprintf(buf, sizeof(buf), "base %.3f\"", m_Baseline.rearWheelInches);
-                dl->AddText(ImVec2(p.x - 96.0f, p.y + 2.0f), IM_COL32(77, 204, 217, 140), buf);
-            }
+                snprintf(buf, sizeof(buf), "%s  %+.2f mm", st.name,
+                         StationHeightChangeIn(m_Cfg, m_Baseline, st.aheadIn) * DT::IN_TO_MM);
+            else
+                snprintf(buf, sizeof(buf), "%s", st.name);
+            anchoredText(p.x + 8.0f, 0.0f, p.y - 22.0f, statusCol, buf);
         }
 
         // Level / tilt verdict above the chassis. Level when the mount offset
-        // matches the wheel-radius difference.
-        const float rNewF = m_FrontWheelDia * 0.5f;
-        const float rNewR = m_RearWheelDia  * 0.5f;
-        const float mismatch = (rNewR - rNewF) - (float)m_Cfg.mountOffsetIn; // 0 => level
-        const glm::vec2 anchor = { 0.0f, std::max(m_FrontWheelDia, m_RearWheelDia) + 0.35f };
+        // matches the wheel-radius difference; a tilt states its size and angle.
         ImVec2 mp;
-        if (worldToScreen(anchor, mp))
+        if (worldToScreen(m_VerdictWorld, mp))
         {
-            if (std::abs(mismatch) < 0.02f)
-            {
-                snprintf(buf, sizeof(buf), "CHASSIS LEVEL  (mount offset %.3f\" = rear-front radius)",
-                         (float)m_Cfg.mountOffsetIn);
-                dl->AddText(ImVec2(mp.x - 150.0f, mp.y), IM_COL32(90, 240, 115, 255), buf);
-            }
-            else
-            {
-                snprintf(buf, sizeof(buf), "NOT LEVEL: %s end rides %.3f\" high  (need mount offset %.3f\")",
-                         mismatch > 0 ? "rear" : "front", std::abs(mismatch),
-                         rNewR - rNewF);
-                dl->AddText(ImVec2(mp.x - 160.0f, mp.y), IM_COL32(255, 150, 60, 255), buf);
-            }
+            FormatChassisVerdict(m_Cfg, buf, sizeof(buf));
+            anchoredText(mp.x, 0.5f, mp.y, statusCol, buf);
         }
     }
 

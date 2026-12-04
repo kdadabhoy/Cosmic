@@ -153,6 +153,7 @@ set(COSMIC_TEST_SOURCES
     test_wo05_host.cpp
     test_sftelem_protocol.cpp
     test_sftelem_hub.cpp
+    test_sftelem_drivetrain.cpp
     test_crossbuild_scene.cpp
     # W9 refactored TelemHub::PumpSerial's pure half into the public
     # IngestChunk, so the framing/routing path can be driven without a COM port.

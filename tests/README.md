@@ -29,6 +29,7 @@ or via CTest from the build directory: `ctest -C Debug --output-on-failure`.
 | `test_spatial.cpp` | `math/Spatial.h` — Euler ZYX ↔ quaternion round-trips, body-rate integration, NED ↔ render frame mapping |
 | `test_bufferlayout.cpp` | `graphics/Buffer.h` — offsets/stride/component counts, instanced flag |
 | `test_telemetry_roundtrip.cpp` | `DataRecorder` → `scene.bin` → `DataPlayer` full binary round-trip, directory fallback (per-entity `.bin` without `scene.bin`), clean failure on empty dirs |
+| `test_sftelem_drivetrain.cpp` | SF_Telem `DrivetrainModel.h` chassis attitude — level / tilt verdict and tolerance, tilt angle from the wheelbase, height change at a station ahead of the front axle, and the lift planner's keep-pulleys mode (each expected number worked by hand in a comment) |
 
 ## Ground rules for new tests
 

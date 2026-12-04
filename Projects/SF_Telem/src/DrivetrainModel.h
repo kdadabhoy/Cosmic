@@ -44,7 +44,26 @@ namespace Workspace
         constexpr double G                = 9.80665;
         constexpr double MPS_TO_MPH       = 2.237;
         constexpr double M_TO_FT          = 3.28084;
+        constexpr double IN_TO_MM         = 25.4;
+        constexpr double RAD_TO_DEG       = 180.0 / PI;
+
+        // Ride-height mismatch (in) that still reads as "level". Same 0.02 in
+        // threshold the schematic has always used.
+        constexpr double LEVEL_TOL_IN     = 0.02;
     }
+
+    // -----------------------------------------------------------------------
+    // A named point along the chassis, used to report how much a wheel change
+    // raises or lowers that point. Measured along the chassis from the front
+    // axle; positive = ahead of the front axle (toward the weapon).
+    // -----------------------------------------------------------------------
+    struct ChassisStation
+    {
+        const char* name    = "";
+        double      aheadIn = 0.0;   // in, ahead of the front axle
+    };
+
+    constexpr int k_ChassisStationCount = 2;
 
     // -----------------------------------------------------------------------
     // All user-editable inputs (mirrors DrivetrainInputeTemplate.txt).
@@ -71,6 +90,24 @@ namespace Workspace
         // level when this offset equals (rearRadius - frontRadius); the default
         // 0.5 in makes the stock 2.5 in / 3.5 in combo sit level.
         double mountOffsetIn = 0.5;
+
+        // Tilt geometry (does NOT affect the sim). When the wheel radii do not
+        // match the mount offset the chassis pivots about the front axle: the
+        // rear end rides high (nose down) or low (nose up). The wheelbase turns
+        // that ride-height mismatch into an angle, and the stations report what
+        // it does to the height of points ahead of the front axle.
+        double wheelbaseIn = 287.5 / DT::IN_TO_MM;   // in, front axle to rear axle (287.5 mm, from CAD)
+        ChassisStation stations[k_ChassisStationCount] =
+        {
+            { "Weapon shaft", 38.65 / DT::IN_TO_MM },   // 38.65 mm ahead of the front axle (from CAD)
+            { "Fork tip",     250.0 / DT::IN_TO_MM },   // 250 mm ahead of the front axle
+        };
+
+        // A slightly tilted chassis is a valid build when the wheels are picked
+        // to keep the surface speeds matched on the same pulleys. With this on,
+        // a mismatch inside the tolerance reads as OK instead of NOT LEVEL.
+        bool   allowTilt = false;
+        double tiltTolIn = 1.0 / DT::IN_TO_MM;       // in, largest rear-vs-front ride-height mismatch accepted (1 mm)
 
         // Efficiency
         double speedFactor           = 0.85;
@@ -397,6 +434,135 @@ namespace Workspace
             rThis  = (cfg.rearWheelInches / 2.0) * DT::INCHES_TO_METERS;
         }
         return (kOther > 1e-12) ? rThis / (G * kOther) : 0.0;
+    }
+
+    // -----------------------------------------------------------------------
+    // Chassis attitude — how the chassis sits on its two axles. Pure geometry,
+    // no simulation. Small-angle throughout (a real tilt is a fraction of a
+    // degree), so heights change linearly along the chassis.
+    //
+    // Sign convention: rearHighIn > 0 and tiltDeg > 0 both mean the rear end
+    // rides high, i.e. the nose (weapon end) points DOWN.
+    // -----------------------------------------------------------------------
+    enum ChassisLevelStatus : int
+    {
+        CHASSIS_LEVEL     = 0,   // mismatch inside DT::LEVEL_TOL_IN
+        CHASSIS_TILT_OK   = 1,   // tilted, but allowTilt is on and it is inside tiltTolIn
+        CHASSIS_NOT_LEVEL = 2    // tilted and not accepted
+    };
+
+    struct ChassisAttitude
+    {
+        double levelOffsetIn = 0.0;            // in,  mount offset that would sit level (rear radius - front radius)
+        double rearHighIn    = 0.0;            // in,  rear ride height above level (+ = rear high, nose down)
+        double tiltDeg       = 0.0;            // deg, chassis tilt (+ = nose down)
+        int    status        = CHASSIS_LEVEL;  // ChassisLevelStatus
+    };
+
+    inline ChassisAttitude ComputeChassisAttitude(const DrivetrainConfig& cfg)
+    {
+        ChassisAttitude att;
+
+        // Each axle sits one wheel radius above the ground. The chassis is level
+        // when the rear mount is higher than the front mount by that difference.
+        const double rFront = cfg.frontWheelInches * 0.5;
+        const double rRear  = cfg.rearWheelInches  * 0.5;
+        att.levelOffsetIn = rRear - rFront;
+        att.rearHighIn    = att.levelOffsetIn - cfg.mountOffsetIn;
+
+        // tilt = atan(mismatch / wheelbase), e.g. 0.8 mm over 287.5 mm = 0.16 deg.
+        if (cfg.wheelbaseIn > 0.0)
+            att.tiltDeg = std::atan(att.rearHighIn / cfg.wheelbaseIn) * DT::RAD_TO_DEG;
+
+        const double mismatch = std::abs(att.rearHighIn);
+        if (mismatch < DT::LEVEL_TOL_IN)
+            att.status = CHASSIS_LEVEL;
+        else if (cfg.allowTilt && mismatch <= cfg.tiltTolIn + 1e-9)
+            att.status = CHASSIS_TILT_OK;
+        else
+            att.status = CHASSIS_NOT_LEVEL;
+
+        return att;
+    }
+
+    // Height (in) above the ground of the chassis line at a station `aheadIn`
+    // ahead of the front axle. The chassis line passes through the front axle and
+    // lies flat when the chassis is level, so it reads the front wheel radius at
+    // the front axle and drops ahead of it when the nose is down:
+    //   height = frontRadius - rearHigh * ahead / wheelbase
+    inline double ChassisHeightAtStationIn(const DrivetrainConfig& cfg, double aheadIn)
+    {
+        const double rFront   = cfg.frontWheelInches * 0.5;
+        const double rearHigh = ComputeChassisAttitude(cfg).rearHighIn;
+        if (cfg.wheelbaseIn <= 0.0) return rFront;
+        return rFront - rearHigh * aheadIn / cfg.wheelbaseIn;
+    }
+
+    // Height change (in) at a station going from `base` to `cfg`. With the same
+    // mount offset in both this is
+    //   frontRise - (rearRise - frontRise) * ahead / wheelbase
+    // where each rise is that axle's wheel-radius gain.
+    inline double StationHeightChangeIn(const DrivetrainConfig& cfg,
+                                        const DrivetrainConfig& base,
+                                        double aheadIn)
+    {
+        return ChassisHeightAtStationIn(cfg, aheadIn) - ChassisHeightAtStationIn(base, aheadIn);
+    }
+
+    // -----------------------------------------------------------------------
+    // Lift with the pulleys untouched (tilted chassis allowed).
+    //
+    // Exact surface-speed sync needs K_front = K_rear, which with fixed pulleys
+    // pins the wheel diameter RATIO: rearDia / frontDia = Rrear / Rfront. So a
+    // lift scales both wheels together, the rear grows more than the front (when
+    // it is the bigger wheel) and the chassis tilts instead of a pulley changing.
+    // -----------------------------------------------------------------------
+
+    // Rear wheel diameter (in) that exactly syncs with a given front diameter on
+    // the current pulleys.
+    inline double SyncRearDiameterIn(const DrivetrainConfig& cfg, double frontDiaIn)
+    {
+        const double Rfront = cfg.frontPulleyTeeth / cfg.motorPulleyFront;
+        const double Rrear  = cfg.rearPulleyTeeth  / cfg.motorPulleyRear;
+        return (Rfront > 1e-12) ? frontDiaIn * Rrear / Rfront : 0.0;
+    }
+
+    // The config after raising the front axle by `frontLiftIn` (front diameter
+    // grows by 2x that) with the rear wheel re-sized for exact sync. Pulleys and
+    // everything else are unchanged; ComputeChassisAttitude() of the result gives
+    // the tilt this lift costs.
+    inline DrivetrainConfig LiftKeepingPulleys(const DrivetrainConfig& cfg, double frontLiftIn)
+    {
+        DrivetrainConfig lifted = cfg;
+        lifted.frontWheelInches = cfg.frontWheelInches + 2.0 * frontLiftIn;
+        lifted.rearWheelInches  = SyncRearDiameterIn(cfg, lifted.frontWheelInches);
+        return lifted;
+    }
+
+    // Front-lift band (in, relative to the current front wheel) that keeps the
+    // ride-height mismatch inside +/- tolIn with the pulleys untouched. Returns
+    // false when no lift can get there (front and rear ratios equal, so the
+    // mismatch never moves, or the wheels would have to shrink to nothing).
+    //   rearHigh(h) = s * (frontRadius + h) - mountOffset,  s = Rrear/Rfront - 1
+    inline bool TiltLiftBandIn(const DrivetrainConfig& cfg, double tolIn,
+                               double& liftLoIn, double& liftHiIn)
+    {
+        const double Rfront = cfg.frontPulleyTeeth / cfg.motorPulleyFront;
+        const double Rrear  = cfg.rearPulleyTeeth  / cfg.motorPulleyRear;
+        if (Rfront <= 1e-12) return false;
+
+        const double s = Rrear / Rfront - 1.0;
+        if (std::abs(s) < 1e-9) return false;
+
+        const double rFront = cfg.frontWheelInches * 0.5;
+        const double hA = (cfg.mountOffsetIn - tolIn) / s - rFront;
+        const double hB = (cfg.mountOffsetIn + tolIn) / s - rFront;
+        liftLoIn = std::min(hA, hB);
+        liftHiIn = std::max(hA, hB);
+
+        // A wheel cannot have a negative radius.
+        liftLoIn = std::max(liftLoIn, -rFront);
+        return liftHiIn > liftLoIn;
     }
 
     // -----------------------------------------------------------------------
